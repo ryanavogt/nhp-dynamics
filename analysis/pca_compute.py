@@ -42,6 +42,7 @@ from config import (
     PCA_RESULTS_DIR,
     BIN_SIZE         as binsize,
     KERNEL_WIDTH     as kernel_width,
+    JOINT_CORTEX_KEY as joint_key
 )
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
@@ -52,8 +53,8 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 N_SUBSETS      = 5      # Number of random trial subsamples
 TRIAL_FRACTION = 0.80   # Fraction of each condition's trials per subset
 N_DIMS         = 5      # Subspace dimensionality for principal angles
-NEW_POPDICT    = True   # Set True to rebuild the population SDF dict from scratch
-PCA_OVERWRITE  = True   # Set True to rerun SVD even if a saved PCA file exists
+NEW_POPDICT    = False  # Set True to rebuild the population SDF dict from scratch
+PCA_OVERWRITE  = False   # Set True to rerun SVD even if a saved PCA file exists
 
 all_x = np.arange(0, total_time, binsize)
 
@@ -232,6 +233,15 @@ for cort_idx, cortex in enumerate(cortex_map.keys()):
         monkey_obj.compute_svd(cortex)
         monkey_obj.compute_trial_psth(merged_pop_dict['psth'], cortex, condition_order)
 
+        # Only skip the angle computation if the file already exists
+        angle_file = os.path.join(
+            pca_dir,
+            f'AngleMatrix_{cortex}_monkey{monkey}_PCdims{N_DIMS}.p'
+        )
+        if not PCA_OVERWRITE and os.path.exists(angle_file):
+            print(f'    Skipping angles: {cortex} monkey {monkey} (file exists)')
+            continue
+
         cond_list = list(condition_map[cortex].keys())
         n_conds   = len(cond_list)
 
@@ -307,10 +317,6 @@ for cort_idx, cortex in enumerate(cortex_map.keys()):
             for cj, o_cond in enumerate(cond_list):
                 cond_matrix[ci, cj] = f'{cond}:{o_cond}'
 
-        angle_file = os.path.join(
-            pca_dir,
-            f'AngleMatrix_{cortex}_monkey{monkey}_PCdims{N_DIMS}.p'
-        )
         with open(angle_file, 'wb') as f:
             pkl.dump({
                 'mean':        mean_matrix,
@@ -323,6 +329,92 @@ for cort_idx, cortex in enumerate(cortex_map.keys()):
                 'trial_frac':  TRIAL_FRACTION,
             }, f)
         print(f'    Angle matrix saved → {angle_file}')
+
+# ---------------------------------------------------------------------------
+# Joint PCA across all cortical regions
+# ---------------------------------------------------------------------------
+cortex_list = list(cortex_map.keys())  # ['M1', 'PMd', 'PMv']
+
+for monkey in monkeys.values():
+    monkey.assemble_joint_cortex(cortex_list, joint_key=joint_key)
+    monkey.compute_svd(joint_key)
+
+    angle_file = os.path.join(
+        pca_dir,
+        f'AngleMatrix_{joint_key}_monkey{monkey.name}_PCdims{N_DIMS}.p'
+    )
+    if not PCA_OVERWRITE and os.path.exists(angle_file):
+        print(f'  Skipping joint angles: monkey {monkey.name} (file exists)')
+        continue
+
+    # Reuse the same condition structure as any single region for the angle computation
+    cond_list = list(monkey.cortices[cortex_list[0]]['psth']['Merged'].keys())
+    n_conds   = len(cond_list)
+    raw_angles = {c: {o: [] for o in cond_list} for c in cond_list}
+
+    for k in range(N_SUBSETS):
+        subset_Vs = {}
+        for cond in cond_list:
+            cond_psth      = monkey.cortices[joint_key]['psth']['Merged'][cond]
+            idx_per_neuron = [
+                np.random.choice(p.shape[0],
+                                 max(2, int(round(p.shape[0] * TRIAL_FRACTION))),
+                                 replace=False)
+                for p in cond_psth
+            ]
+            subset_Vs[cond] = compute_subspace(cond_psth, idx_per_neuron, N_DIMS,
+                                               kernel_width, binsize)
+
+        for cond in cond_list:
+            for o_cond in cond_list:
+                if cond == o_cond:
+                    cond_psth = monkey.cortices[joint_key]['psth']['Merged'][cond]
+                    idx_pairs = []
+                    for p in cond_psth:
+                        n      = p.shape[0]
+                        half_n = max(1, int(round(n * TRIAL_FRACTION / 2)))
+                        pool   = np.random.choice(n, 2 * half_n, replace=False)
+                        idx_pairs.append((pool[:half_n], pool[half_n:]))
+                    V1 = compute_subspace(cond_psth, [pair[0] for pair in idx_pairs],
+                                          N_DIMS, kernel_width, binsize)
+                    V2 = compute_subspace(cond_psth, [pair[1] for pair in idx_pairs],
+                                          N_DIMS, kernel_width, binsize)
+                    G  = V1.T @ V2
+                else:
+                    G  = subset_Vs[cond].T @ subset_Vs[o_cond]
+
+                cosines = torch.linalg.svdvals(G).numpy()
+                raw_angles[cond][o_cond].append(cosines)
+
+    mean_matrix = np.zeros((n_conds, n_conds))
+    std_matrix  = np.zeros((n_conds, n_conds))
+    for ci, cond in enumerate(cond_list):
+        for cj, o_cond in enumerate(cond_list):
+            stacked = np.stack(raw_angles[cond][o_cond], axis=0)
+            mean_matrix[ci, cj] = stacked[:, 0].mean()
+            std_matrix[ci, cj]  = stacked[:, 0].std(ddof=1)
+
+    cond_matrix = np.empty((n_conds, n_conds), dtype=object)
+    for ci, cond in enumerate(cond_list):
+        for cj, o_cond in enumerate(cond_list):
+            cond_matrix[ci, cj] = f'{cond}:{o_cond}'
+
+    angle_file = os.path.join(
+        pca_dir,
+        f'AngleMatrix_{joint_key}_monkey{monkey.name}_PCdims{N_DIMS}.p'
+    )
+    with open(angle_file, 'wb') as f:
+        pkl.dump({
+            'mean':        mean_matrix,
+            'std':         std_matrix,
+            'raw_angles':  raw_angles,
+            'cond_matrix': cond_matrix,
+            'cond_list':   cond_list,
+            'n_dims':      N_DIMS,
+            'n_subsets':   N_SUBSETS,
+            'trial_frac':  TRIAL_FRACTION,
+        }, f)
+    print(f'  Joint angle matrix saved → {angle_file}')
 
 # ---------------------------------------------------------------------------
 # Save all Monkey objects
@@ -352,7 +444,7 @@ print('\nComputing PC neuron indices (eigenvalue-weighted contribution) ...')
 merged_monkey = monkeys['All']
 joint_indices = {}
 
-for cortex in cortex_map.keys():
+for cortex in list(cortex_map.keys()) + [joint_key]:
     merged_S  = merged_monkey.cortices[cortex]['SVD']['Merged']['Full']['S']
     merged_V  = merged_monkey.cortices[cortex]['SVD']['Merged']['Full']['V']
     eigvals   = merged_S[:3] ** 2
@@ -369,5 +461,55 @@ joint_indices_file = os.path.join(
 with open(joint_indices_file, 'wb') as f:
     pkl.dump(joint_indices, f)
 print(f'PC neuron indices saved → {joint_indices_file}')
+
+# ---------------------------------------------------------------------------
+# Per-region contribution to joint PC space (neuron-normalized)
+#
+# For each region, the mean eigenvalue-weighted contribution of its neurons
+# to the joint PC space is computed as:
+#   mean_w_region = (1/N_region) * sum_{i in region}( w_i )
+# where w_i = sqrt( sum_j( λ_j * V_ij² ) / sum_j( λ_j ) ) for j in {1,2,3}
+# and neuron indices for each region are recovered from cortex_map applied
+# to the joint V matrix (which stacks regions in cortex_map order).
+#
+# Output: pcRegionContribution_merged{n}.p
+# ---------------------------------------------------------------------------
+print('\nComputing per-region contributions to joint PC space ...')
+
+joint_S = merged_monkey.cortices[joint_key]['SVD']['Merged']['Full']['S']
+joint_V = merged_monkey.cortices[joint_key]['SVD']['Merged']['Full']['V']
+
+eigvals   = joint_S[:3] ** 2
+eig_total = (joint_S ** 2).sum()
+
+# Per-neuron weights across the full joint population
+all_weights = (
+    (eigvals * joint_V[:, :3] ** 2).sum(dim=1) / eig_total
+).sqrt()  # shape: (N_total,)
+
+# Recover each region's slice of the joint neuron axis.
+# cortex_map stores global indices into merged_pop_sdf, which is the same
+# order in which assemble_joint_cortex concatenates regions.
+region_contributions = {}
+offset = 0
+for cortex in cortex_map.keys():
+    n_neurons = merged_monkey.cortices[cortex]['neurons']
+    region_weights = all_weights[offset: offset + n_neurons]
+    region_contributions[cortex] = {
+        'mean_weight':   region_weights.mean().item(),
+        'std_weight':    region_weights.std().item(),
+        'n_neurons':     n_neurons,
+        'neuron_weights': region_weights,
+    }
+    offset += n_neurons
+    print(f'  {cortex}: mean weight = {region_contributions[cortex]["mean_weight"]:.4f} '
+          f'(n={n_neurons})')
+
+region_contrib_file = os.path.join(
+    pca_dir, f'pcRegionContribution_merged{len(monkey_name_map)}.p'
+)
+with open(region_contrib_file, 'wb') as f:
+    pkl.dump(region_contributions, f)
+print(f'Per-region contributions saved → {region_contrib_file}')
 
 print('\npca_compute.py complete.')

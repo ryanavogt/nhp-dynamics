@@ -191,3 +191,24 @@ class Monkey:
             test_losses[cond] = np.mean(test_losses[cond])
             train_losses[cond] = np.mean(train_losses[cond])
         return test_losses, train_losses, dmds
+
+    def assemble_joint_cortex(self, cortex_list, joint_key='All'):
+        self.check_cortex(joint_key)
+        conditions = list(self.cortices[cortex_list[0]]['sdf']['Merged'].keys())
+        joint_sdf = {}
+        joint_psth = {}
+        for cond in conditions:
+            joint_sdf[cond] = torch.cat(
+                [self.cortices[cx]['sdf']['Merged'][cond] for cx in cortex_list], dim=0
+            )
+            joint_psth[cond] = [
+                neuron for cx in cortex_list
+                for neuron in self.cortices[cx]['psth']['Merged'][cond]
+            ]
+        self.cortices[joint_key]['sdf'] = {'Merged': joint_sdf}
+        self.cortices[joint_key]['psth'] = {'Merged': joint_psth}
+        self.cortices[joint_key]['neurons'] = sum(
+            self.cortices[cx]['neurons'] for cx in cortex_list
+        )
+        # Populate condition_map so compute_svd can proceed unchanged
+        self.condition_map[joint_key] = {cond: None for cond in conditions}

@@ -18,6 +18,8 @@ MONKEY_LIST_FORMAT_B = ['R', 'G']
 # All monkeys: spike times stored in seconds and must be scaled to ms.
 SCALE_MONKEYS        = ['R', 'G', 'Y', 'B']
 
+JOINT_CORTEX_KEY = 'All' #Key for the merged Monkey PCA computation
+
 # ── Signal processing ─────────────────────────────────────────────────────────
 BIN_SIZE     = 5   # ms — width of histogram bins
 KERNEL_WIDTH = 25  # ms — Gaussian kernel width for SDF

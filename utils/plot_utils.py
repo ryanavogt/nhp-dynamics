@@ -3,8 +3,13 @@ import seaborn as sns
 import numpy as np
 import colorsys
 import math
-from utils.sig_proc import gen_psth, gen_sdf
+import os
+import pickle as pkl
+import torch
+from adjustText import adjust_text
 import matplotlib as mpl
+from utils.sig_proc import gen_psth, gen_sdf
+from utils.pca_utils import project_sdf
 
 # Import shared constants from central config — re-exported under the original names
 # so that existing callers (`from plot_utils import epoch_window_map`) still work.
@@ -267,3 +272,155 @@ def raster_plot(neuron_list, region_spikes, event_list, epoch_window_map, condit
             ax.axvline(epoch_time, alpha=.8, color='k')
 
     return fig, axs
+
+def plot_pc_trajectories(ax2, ax3, cond_list, monkey_obj, cortex_key,
+                         V_full, epoch_window_map, event_marker_idx,
+                         epochs, event_map, event_map_aligned,
+                         epoch_shapes, event_shapes, binsize):
+    """
+    Project each condition's SDF onto V_full and plot 2D/3D trajectories
+    with epoch and event markers.
+
+    Returns ax2_traj_data: list of (x_arr, y_arr, color, short_label)
+    for use by place_trajectory_labels().
+    """
+    ax2_traj_data = []
+    for cond in cond_list:
+        cond_sdf  = monkey_obj.cortices[cortex_key]['SVD']['Merged'][cond]['sdf']
+        cond_proj = project_sdf(cond_sdf, V_full)
+        x, y, z   = cond_proj[:, :3].T
+
+        ax3.plot(x, y, z, label=cond)
+        line2d, = ax2.plot(x, y)
+        ax2_traj_data.append((x.numpy(), y.numpy(),
+                               line2d.get_color(), cond[:3]))
+
+        for epoch in epochs:
+            new_epoch = 'Grasp On' if epoch == 'Grasp' else epoch
+            ei = epoch_window_map[epoch]['time'] // binsize
+            ax3.scatter(x[ei], y[ei], z[ei],
+                        marker=epoch_shapes[new_epoch], c='k', s=18)
+            ax2.scatter(x[ei], y[ei],
+                        marker=epoch_shapes[new_epoch], c='k', s=18)
+
+        for event in event_marker_idx:
+            if event not in event_map:
+                continue
+            mi = event_marker_idx[event]['mean'][0]
+            em_x, em_y, em_z = cond_proj[mi, :3]
+            if event in event_map_aligned:
+                mkr, alpha, size = epoch_shapes[event_map[event]], 0.7, 25
+            else:
+                mkr, alpha, size = event_shapes[event_map[event]], 0.3, 25
+            ax3.scatter(em_x.item(), em_y.item(), em_z.item(),
+                        marker=mkr, c='k', alpha=alpha, s=size)
+            ax2.scatter(em_x.item(), em_y.item(),
+                        marker=mkr, c='k', alpha=alpha, s=size)
+
+    return ax2_traj_data
+
+
+def plot_variance_explained(ax, cond_list, monkey_obj, cortex_key,
+                            S_full, pcs_plotted,
+                            label_size, tick_size, show_ylabel=True):
+    """
+    Scatter per-condition and full-population cumulative variance explained.
+    """
+    for cond in cond_list:
+        cond_svd = monkey_obj.cortices[cortex_key]['SVD']['Merged'][cond]
+        cond_cov = cond_svd['cov']
+        V_cond   = cond_svd['V']
+        cond_var = torch.cumsum(
+            torch.diagonal(V_cond.T @ cond_cov @ V_cond), dim=0)
+        ax.scatter(np.arange(1, pcs_plotted + 1),
+                   (cond_var / cond_var.max())[:pcs_plotted],
+                   label=cond[:6], s=18)
+
+    var     = S_full.square()
+    var_sum = torch.cumsum(var, 0)
+    ax.scatter(range(1, pcs_plotted + 1),
+               (var_sum / var_sum[-1])[:pcs_plotted],
+               label='All', color='k', s=18)
+    ax.set_xlabel('PC index', fontsize=label_size)
+    ax.set_ylim([0, 1.05])
+    ax.tick_params(labelsize=tick_size, pad=0)
+    if show_ylabel:
+        ax.set_ylabel('Variance Explained', fontsize=label_size)
+
+
+def place_trajectory_labels(ax, ax2_traj_data, annot_small):
+    """
+    Place condition labels at each trajectory's most isolated point
+    and resolve overlaps with adjust_text.
+    """
+    xy_arrays = np.stack(
+        [np.column_stack([xd, yd]) for xd, yd, _, _ in ax2_traj_data], axis=0
+    )
+    ax.margins(0.25)
+    texts = []
+    for i, (xi, yi, lc, lbl) in enumerate(ax2_traj_data):
+        other_pts = np.delete(xy_arrays, i, axis=0).reshape(-1, 2)
+        dists     = np.linalg.norm(
+            xy_arrays[i][:, None, :] - other_pts[None, :, :], axis=2
+        )
+        best_t = int(np.argmax(dists.min(axis=1)))
+        t = ax.text(xi[best_t], yi[best_t], lbl,
+                    fontsize=annot_small, color=lc,
+                    fontweight='bold', ha='center', va='center', clip_on=False)
+        texts.append(t)
+
+    lines = [obj for obj in ax.get_lines() if len(obj.get_xdata()) > 1]
+    adjust_text(
+        texts, ax=ax, objects=lines,
+        expand=(1.3, 1.5), force_text=(0.4, 0.6), force_objects=(0.3, 0.5),
+        arrowprops=dict(arrowstyle='-', color='gray', lw=0.5),
+        min_arrow_len=4, ensure_inside_axes=True,
+    )
+
+
+def plot_angle_heatmap(ax, cbar_ax, fig, angle_data, n_conds, cond_list,
+                       angle_cmap, angle_norm, label_size, tick_size, annot_small):
+    """
+    Render a principal angle heatmap with mean ± SD annotations.
+    Returns True if the file was found and plotted, False otherwise.
+    """
+    mean_mat = angle_data['mean']
+    std_mat  = angle_data['std']
+
+    ax.pcolor(mean_mat, cmap=angle_cmap, norm=angle_norm)
+    bbox_props = dict(facecolor='black', alpha=0.4, edgecolor='none', pad=0.1)
+    for ci in range(n_conds):
+        for cj in range(n_conds):
+            col = 'yellow' if ci == cj else 'white'
+            ax.text(cj + 0.5, ci + 0.5,
+                    f'{mean_mat[ci, cj]:.2f}\n±{std_mat[ci, cj]:.2f}',
+                    color=col, va='center', ha='center',
+                    fontsize=annot_small, bbox=bbox_props)
+    ax.set_yticks(np.arange(n_conds) + .5,
+                  [c[:3] for c in cond_list], fontsize=tick_size)
+    ax.set_xticks(np.arange(n_conds) + .5,
+                  [c[:3] for c in cond_list], fontsize=tick_size)
+    ax.tick_params(axis='both', pad=1, length=0)
+    ax.vlines(np.arange(n_conds)[1:], 0, n_conds, colors='w')
+    ax.hlines(np.arange(n_conds)[1:], 0, n_conds, colors='w')
+    ax.invert_yaxis()
+    ax.set_title('Principal Angles', fontsize=label_size)
+
+    if cbar_ax is not None:
+        sm = mpl.cm.ScalarMappable(cmap=angle_cmap, norm=angle_norm)
+        sm.set_array([])
+        cbar = fig.colorbar(sm, cax=cbar_ax, orientation='vertical')
+        cbar.set_label(r'$\cos(\theta_1)$', fontsize=label_size)
+        cbar.ax.tick_params(labelsize=annot_small, pad=1)
+
+    return True
+
+
+def style_3d_ax(ax3, elev=20, azim=-55, annot_small=8):
+    """Apply standard 3D axis styling."""
+    for axis in [ax3.xaxis, ax3.yaxis, ax3.zaxis]:
+        axis.pane.fill = False
+        axis.pane.set_edgecolor('lightgray')
+    ax3.set_box_aspect([1.3, 1.0, 0.75])
+    ax3.view_init(elev=elev, azim=azim)
+    ax3.tick_params(labelsize=annot_small, pad=-6)
