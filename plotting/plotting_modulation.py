@@ -236,7 +236,7 @@ both_legend_colors = [mod_color_map[m] for m in both_mod_list]
 legend_handles = [Patch(facecolor=c, label=l)
                   for c, l in zip(both_legend_colors, both_legend_labels)]
 f.legend(handles=legend_handles, loc='lower center',
-         title='Both-hand modulation subtypes', title_fontsize=9,
+         title='Both-hand modulation subtype proportions', title_fontsize=9,
          ncols=4, frameon=False, fontsize=8,
          bbox_to_anchor=(0.5, 0.01))
 

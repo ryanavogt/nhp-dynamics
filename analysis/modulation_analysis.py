@@ -24,7 +24,7 @@ from config import (
     P_SCORE              as p_score,
 )
 from utils.sig_proc import epoch_trial_rates, laterality_ttest
-from scipy.stats import ttest_rel, ttest_ind
+from scipy.stats import ttest_rel, ttest_ind, chi2_contingency, chi2 as chi2_dist
 from statsmodels.stats.multitest import multipletests
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
@@ -399,3 +399,347 @@ with open(merged_mods_filename, 'wb') as f:
     pkl.dump(merged_mods, f)
 
 print('MergedModDataFrame, HandUseMod, and MergedMods saved')
+
+# ---------------------------------------------------------------------------
+# Statistical tests for reviewer comment C21
+# Tests T6, T7, T8 — modulation type proportions across regions and epochs
+# ---------------------------------------------------------------------------
+_ALPHA    = 0.05
+_REGIONS  = ['M1', 'PMd', 'PMv']
+_EPOCHS   = ['Cue', 'Grasp']
+
+# Use the in-memory merged_mod_df; filter to contralateral side so each
+# neuron contributes one row per epoch.
+_mod_df = merged_mod_df[merged_mod_df['side'] == 'contralateral'].copy()
+_mod_df['mod_type_broad'] = _mod_df['mod_type'].apply(
+    lambda x: 'both' if str(x).startswith('both') else x)
+
+
+def _cramers_v(chi2_val, n, r, c):
+    return float(np.sqrt(chi2_val / (n * (min(r, c) - 1))))
+
+
+def _bsig(p, n_comp, alpha=_ALPHA):
+    """Return significance stars after Bonferroni correction."""
+    thr = alpha / n_comp
+    if   p < thr / 100: return '***'
+    elif p < thr / 10:  return '**'
+    elif p < thr:       return '*'
+    else:               return 'ns'
+
+
+def _hline(w=72): print('─' * w)
+
+
+# ------------------------------------------------------------------
+# T6 — region × mod_type_broad per epoch (3×4 chi-square, Cramér's V)
+# ------------------------------------------------------------------
+def modulation_type_region_stats(df, regions, epochs_list):
+    """
+    H0: distribution of mod_type_broad (both / contra / ipsi / none) is
+    independent of region.  Tested separately for Cue and Grasp with a 3×4
+    chi-square; Bonferroni correction over 2 omnibus tests.  Pairwise
+    follow-ups (3 pairs) corrected over 3 comparisons per epoch.
+    """
+    n_omnibus  = len(epochs_list)
+    n_pairwise = 3
+    pairs      = [('M1', 'PMd'), ('M1', 'PMv'), ('PMd', 'PMv')]
+    results    = {}
+    for epoch in epochs_list:
+        sub   = df[df['event'] == epoch]
+        table = pd.crosstab(sub['region'], sub['mod_type_broad'])
+        table = table.reindex(index=regions).fillna(0).astype(int)
+        chi2_o, p_o, dof_o, _ = chi2_contingency(table.values)
+        n_o = int(table.values.sum())
+        V_o = _cramers_v(chi2_o, n_o, *table.shape)
+        pairwise = []
+        for r1, r2 in pairs:
+            pw = table.loc[[r1, r2]].values
+            chi2_pw, p_pw, dof_pw, _ = chi2_contingency(pw)
+            V_pw = _cramers_v(chi2_pw, int(pw.sum()), 2, pw.shape[1])
+            pairwise.append({
+                'comparison': f'{r1} vs {r2}',
+                'chi2': round(chi2_pw, 3), 'dof': dof_pw,
+                'V':    round(V_pw,    3),
+                'p_raw':  p_pw,
+                'p_corr': min(p_pw * n_pairwise, 1.0),
+                'sig':    _bsig(p_pw, n_pairwise),
+            })
+        results[epoch] = {
+            'omnibus': {
+                'chi2':   round(chi2_o, 3), 'dof': dof_o,
+                'V':      round(V_o,    3),
+                'p_raw':  p_o,
+                'p_corr': min(p_o * n_omnibus, 1.0),
+                'sig':    _bsig(p_o, n_omnibus),
+                'table':  table,
+            },
+            'pairwise': pairwise,
+        }
+    return results
+
+
+# ------------------------------------------------------------------
+# T7 — Bowker symmetry test: Cue → Grasp within each region
+# ------------------------------------------------------------------
+def _bowker(transition_matrix):
+    """
+    Bowker (1948) symmetry test for a K×K square matrix.
+    Returns (statistic, df, p).  Pairs where T[i,j]+T[j,i]==0 are skipped.
+    """
+    T    = np.array(transition_matrix, dtype=float)
+    K    = T.shape[0]
+    stat = 0.0
+    df   = 0
+    for i in range(K):
+        for j in range(i + 1, K):
+            denom = T[i, j] + T[j, i]
+            if denom > 0:
+                stat += (T[i, j] - T[j, i]) ** 2 / denom
+                df   += 1
+    p = float(chi2_dist.sf(stat, df)) if df > 0 else np.nan
+    return round(stat, 3), df, p
+
+
+def modulation_epoch_change_stats(df, regions):
+    """
+    H0: the modulation-type distribution is symmetric across the Cue→Grasp
+    transition within each region (Bowker symmetry test on the 4×4 transition
+    matrix).  Bonferroni correction over 3 regions.
+    """
+    n_comp = len(regions)
+    cats   = ['both', 'contra', 'ipsi', 'none']
+    results = []
+    for region in regions:
+        sub  = df[df['region'] == region][['n_idc', 'event', 'mod_type_broad']]
+        wide = sub.pivot(index='n_idc', columns='event',
+                         values='mod_type_broad').dropna(subset=['Cue', 'Grasp'])
+        trans = pd.crosstab(wide['Cue'], wide['Grasp'])
+        trans = trans.reindex(index=cats, columns=cats).fillna(0).astype(int)
+        stat, df_val, p = _bowker(trans.values)
+        results.append({
+            'region':  region,
+            'stat':    stat, 'df': df_val,
+            'p_raw':   p,
+            'p_corr':  min(p * n_comp, 1.0) if not np.isnan(p) else np.nan,
+            'sig':     _bsig(p, n_comp)      if not np.isnan(p) else 'na',
+            'table':   trans,
+        })
+    return results, n_comp
+
+
+# ------------------------------------------------------------------
+# T8 — bilateral subtypes across regions (only 'both:*' neurons)
+# ------------------------------------------------------------------
+def bilateral_subtype_region_stats(df, regions, epochs_list):
+    """
+    H0: distribution of bilateral subtypes (both:contra / both:equal /
+    both:ipsi / both:opp) is independent of region.  Tested per epoch with a
+    3×4 chi-square; Bonferroni correction over 2 omnibus tests.  Pairwise
+    follow-ups (3 pairs) corrected over 3 comparisons per epoch.
+    """
+    n_omnibus  = len(epochs_list)
+    n_pairwise = 3
+    pairs      = [('M1', 'PMd'), ('M1', 'PMv'), ('PMd', 'PMv')]
+    subtypes   = ['both:contra', 'both:equal', 'both:ipsi', 'both:opp']
+    results    = {}
+    for epoch in epochs_list:
+        sub   = df[(df['event'] == epoch) & (df['mod_type'].isin(subtypes))]
+        table = pd.crosstab(sub['region'], sub['mod_type'])
+        table = table.reindex(index=regions, columns=subtypes).fillna(0).astype(int)
+        chi2_o, p_o, dof_o, _ = chi2_contingency(table.values)
+        n_o = int(table.values.sum())
+        V_o = _cramers_v(chi2_o, n_o, *table.shape)
+        pairwise = []
+        for r1, r2 in pairs:
+            pw = table.loc[[r1, r2]].values
+            chi2_pw, p_pw, dof_pw, _ = chi2_contingency(pw)
+            V_pw = _cramers_v(chi2_pw, int(pw.sum()), 2, pw.shape[1])
+            pairwise.append({
+                'comparison': f'{r1} vs {r2}',
+                'chi2': round(chi2_pw, 3), 'dof': dof_pw,
+                'V':    round(V_pw,    3),
+                'p_raw':  p_pw,
+                'p_corr': min(p_pw * n_pairwise, 1.0),
+                'sig':    _bsig(p_pw, n_pairwise),
+            })
+        results[epoch] = {
+            'omnibus': {
+                'chi2':   round(chi2_o, 3), 'dof': dof_o,
+                'V':      round(V_o,    3),
+                'p_raw':  p_o,
+                'p_corr': min(p_o * n_omnibus, 1.0),
+                'sig':    _bsig(p_o, n_omnibus),
+                'table':  table,
+            },
+            'pairwise': pairwise,
+        }
+    return results
+
+
+# ------------------------------------------------------------------
+# Print helpers
+# ------------------------------------------------------------------
+def _print_t6(results, epochs_list):
+    print('\n' + '=' * 72)
+    print('T6  —  Modulation type × region  (3×4 chi-square, Cramér\'s V)')
+    print(f'       Omnibus Bonferroni: α={_ALPHA}/{len(epochs_list)} = '
+          f'{_ALPHA/len(epochs_list):.4f} | Pairwise: α={_ALPHA}/3 = {_ALPHA/3:.4f}')
+    for epoch in epochs_list:
+        ob = results[epoch]['omnibus']
+        print(f'\n  {epoch}  omnibus 3×4:  χ²({ob["dof"]}) = {ob["chi2"]:.3f}'
+              f',  V = {ob["V"]:.3f}'
+              f',  p_raw = {ob["p_raw"]:.4f},  p_corr = {ob["p_corr"]:.4f}  {ob["sig"]}')
+        print(f'\n  Counts:\n{ob["table"].to_string(index=True)}')
+        print(f'\n  {"Pair":<14}  {"χ²":>7}  {"df":>3}  {"V":>6}'
+              f'  {"p_raw":>9}  {"p_corr":>9}  {"sig":>4}')
+        for pw in results[epoch]['pairwise']:
+            print(f'  {pw["comparison"]:<14}  {pw["chi2"]:>7.3f}  {pw["dof"]:>3}'
+                  f'  {pw["V"]:>6.3f}'
+                  f'  {pw["p_raw"]:>9.4f}  {pw["p_corr"]:>9.4f}  {pw["sig"]:>4}')
+    _hline()
+
+
+def _print_t7(results, n_comp):
+    print('\n' + '=' * 72)
+    print('T7  —  Cue → Grasp modulation change  (Bowker symmetry test)')
+    print(f'       Bonferroni: α={_ALPHA}/{n_comp} = {_ALPHA/n_comp:.4f}')
+    _hline()
+    print(f'  {"Region":<6}  {"stat":>7}  {"df":>3}  {"p_raw":>9}  {"p_corr":>9}  {"sig":>4}')
+    _hline()
+    for r in results:
+        print(f'  {r["region"]:<6}  {r["stat"]:>7.3f}  {r["df"]:>3}'
+              f'  {r["p_raw"]:>9.4f}  {r["p_corr"]:>9.4f}  {r["sig"]:>4}')
+    print()
+    for r in results:
+        print(f'  Transition matrix ({r["region"]}, Cue→Grasp):\n'
+              f'{r["table"].to_string(index=True)}\n')
+    _hline()
+
+
+def _print_t8(results, epochs_list):
+    print('\n' + '=' * 72)
+    print('T8  —  Bilateral subtypes × region  (3×4 chi-square, Cramér\'s V)')
+    print(f'       Omnibus Bonferroni: α={_ALPHA}/{len(epochs_list)} = '
+          f'{_ALPHA/len(epochs_list):.4f} | Pairwise: α={_ALPHA}/3 = {_ALPHA/3:.4f}')
+    for epoch in epochs_list:
+        ob = results[epoch]['omnibus']
+        print(f'\n  {epoch}  omnibus 3×4:  χ²({ob["dof"]}) = {ob["chi2"]:.3f}'
+              f',  V = {ob["V"]:.3f}'
+              f',  p_raw = {ob["p_raw"]:.4f},  p_corr = {ob["p_corr"]:.4f}  {ob["sig"]}')
+        print(f'\n  Counts:\n{ob["table"].to_string(index=True)}')
+        print(f'\n  {"Pair":<14}  {"χ²":>7}  {"df":>3}  {"V":>6}'
+              f'  {"p_raw":>9}  {"p_corr":>9}  {"sig":>4}')
+        for pw in results[epoch]['pairwise']:
+            print(f'  {pw["comparison"]:<14}  {pw["chi2"]:>7.3f}  {pw["dof"]:>3}'
+                  f'  {pw["V"]:>6.3f}'
+                  f'  {pw["p_raw"]:>9.4f}  {pw["p_corr"]:>9.4f}  {pw["sig"]:>4}')
+    _hline()
+
+
+# ------------------------------------------------------------------
+# Summary: exact counts and proportions for all modulation types
+# ------------------------------------------------------------------
+def _print_modulation_summary(df, regions, epochs_list):
+    _MOD_ORDER = ['contra', 'ipsi', 'both:contra', 'both:ipsi',
+                  'both:equal', 'both:opp', 'none']
+    print('\n' + '=' * 72)
+    print('Modulation type counts and proportions by region × epoch')
+    print('(contralateral side; one row per neuron per epoch)')
+    _hline()
+    for epoch in epochs_list:
+        sub    = df[df['event'] == epoch]
+        counts = (sub.groupby(['region', 'mod_type'])
+                     .size()
+                     .unstack(fill_value=0)
+                     .reindex(index=regions, columns=_MOD_ORDER, fill_value=0))
+        totals = counts.sum(axis=1)
+        props  = counts.divide(totals, axis=0) * 100
+        print(f'\n  Epoch: {epoch}')
+        for region in regions:
+            print(f'\n    {region}  (N = {int(totals[region])})')
+            for col in _MOD_ORDER:
+                n = int(counts.loc[region, col])
+                p = props.loc[region, col]
+                print(f'      {col:<14}  {n:>4}  ({p:5.1f}%)')
+    _hline()
+
+
+# ------------------------------------------------------------------
+# Summary: bilateral subtype proportions (denominator = bilateral neurons)
+# ------------------------------------------------------------------
+def _print_bilateral_subtype_summary(df, regions, epochs_list):
+    _BOTH_ORDER = ['both:contra', 'both:ipsi', 'both:equal', 'both:opp']
+    print('\n' + '=' * 72)
+    print('Bilateral subtype counts and proportions by region × epoch')
+    print('(denominator = bilateral neurons in that region × epoch; matches Panel B)')
+    _hline()
+    for epoch in epochs_list:
+        sub  = df[(df['event'] == epoch) & (df['mod_type'].isin(_BOTH_ORDER))]
+        counts = (sub.groupby(['region', 'mod_type'])
+                     .size()
+                     .unstack(fill_value=0)
+                     .reindex(index=regions, columns=_BOTH_ORDER, fill_value=0))
+        totals = counts.sum(axis=1)
+        props  = counts.divide(totals, axis=0) * 100
+        print(f'\n  Epoch: {epoch}')
+        for region in regions:
+            print(f'\n    {region}  (N_bilateral = {int(totals[region])})')
+            for col in _BOTH_ORDER:
+                n = int(counts.loc[region, col])
+                p = props.loc[region, col]
+                print(f'      {col:<14}  {n:>4}  ({p:5.1f}%)')
+    _hline()
+
+
+# ------------------------------------------------------------------
+# Run
+# ------------------------------------------------------------------
+results_t6 = modulation_type_region_stats(_mod_df, _REGIONS, _EPOCHS)
+results_t7, n_comp_t7 = modulation_epoch_change_stats(_mod_df, _REGIONS)
+results_t8 = bilateral_subtype_region_stats(_mod_df, _REGIONS, _EPOCHS)
+
+_print_modulation_summary(_mod_df, _REGIONS, _EPOCHS)
+_print_bilateral_subtype_summary(_mod_df, _REGIONS, _EPOCHS)
+_print_t6(results_t6, _EPOCHS)
+_print_t7(results_t7, n_comp_t7)
+_print_t8(results_t8, _EPOCHS)
+
+# ------------------------------------------------------------------
+# Save CSV
+# ------------------------------------------------------------------
+_csv_rows = []
+for epoch in _EPOCHS:
+    ob = results_t6[epoch]['omnibus']
+    _csv_rows.append({'test': 'T6_omnibus', 'epoch': epoch,
+                      'comparison': '3x4 omnibus', 'region': 'M1/PMd/PMv',
+                      'chi2': ob['chi2'], 'dof': ob['dof'], 'V': ob['V'],
+                      'p_raw': ob['p_raw'], 'p_corr': ob['p_corr'], 'sig': ob['sig']})
+    for pw in results_t6[epoch]['pairwise']:
+        _csv_rows.append({'test': 'T6_pairwise', 'epoch': epoch,
+                          'comparison': pw['comparison'], 'region': pw['comparison'],
+                          'chi2': pw['chi2'], 'dof': pw['dof'], 'V': pw['V'],
+                          'p_raw': pw['p_raw'], 'p_corr': pw['p_corr'], 'sig': pw['sig']})
+
+for r in results_t7:
+    _csv_rows.append({'test': 'T7_bowker', 'epoch': 'Cue->Grasp',
+                      'comparison': 'Bowker symmetry', 'region': r['region'],
+                      'chi2': r['stat'], 'dof': r['df'], 'V': np.nan,
+                      'p_raw': r['p_raw'], 'p_corr': r['p_corr'], 'sig': r['sig']})
+
+for epoch in _EPOCHS:
+    ob = results_t8[epoch]['omnibus']
+    _csv_rows.append({'test': 'T8_omnibus', 'epoch': epoch,
+                      'comparison': '3x4 omnibus (bilateral)', 'region': 'M1/PMd/PMv',
+                      'chi2': ob['chi2'], 'dof': ob['dof'], 'V': ob['V'],
+                      'p_raw': ob['p_raw'], 'p_corr': ob['p_corr'], 'sig': ob['sig']})
+    for pw in results_t8[epoch]['pairwise']:
+        _csv_rows.append({'test': 'T8_pairwise', 'epoch': epoch,
+                          'comparison': pw['comparison'], 'region': pw['comparison'],
+                          'chi2': pw['chi2'], 'dof': pw['dof'], 'V': pw['V'],
+                          'p_raw': pw['p_raw'], 'p_corr': pw['p_corr'], 'sig': pw['sig']})
+
+_csv_path = os.path.join(MODULATION_DATA, 'modulation_stats_C21.csv')
+pd.DataFrame(_csv_rows).to_csv(_csv_path, index=False, float_format='%.6f')
+print(f'\nC21 results saved → {_csv_path}')
+print('\nmodulation_analysis.py complete.')

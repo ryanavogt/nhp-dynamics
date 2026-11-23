@@ -166,6 +166,16 @@ for reg_idx, region in enumerate(regions):
     ax_bar4     = sf_bar4.subplots(1)
     n_neurons_r = event_neuron_max[region]['neurons']
 
+    # --- print epoch percentages ---
+    print(f'\n{region}  (n = {n_neurons_r})')
+    for side_key, side_label in zip(side_keys4, side_labels4):
+        prop = event_neuron_max[region]['proportions'][side_key]
+        pct = prop * 100
+        vals = ',  '.join(f'{ep.split()[0]}: {v:.1f}%, {int(round(v / 100 * n_neurons_r)):d} neurons,'
+                          for ep, v in zip(active_epochs4, pct))
+        print(f'  {side_label:<16s}  {vals}')
+    # --------------------------------
+
     for s_idx, (side_key, side_label, color) in enumerate(
             zip(side_keys4, side_labels4, side_colors4)):
         prop = event_neuron_max[region]['proportions'][side_key]

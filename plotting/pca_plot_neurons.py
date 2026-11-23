@@ -11,6 +11,9 @@ neuron contribution weights, and produces two sets of figures:
   2. neuronModTypeCont{Cue|Grasp}_orientMerged.png
        Per-cortex bar chart of contribution weights coloured by modulation type
        (orientations merged) and empirical CDF, for each task epoch.
+       Significance labels (*, **) are loaded from the pre-computed permutation
+       test results in pcContribPermTest_merged{n}.p (run pca_contrib_stats.py
+       first).
 
 Figures saved under Results/PCA/figures/.
 Data loaded from Results/PCA/data/PCA_b{b}_k{k}/ and Results/Modulation/data/.
@@ -25,6 +28,7 @@ import os
 import pickle as pkl
 
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
 import numpy as np
 import scipy.stats as stats
 
@@ -37,7 +41,9 @@ from config import (
     BIN_SIZE        as binsize,
     KERNEL_WIDTH    as kernel_width,
 )
-from plot_config import DPI_DRAFT, apply_rcparams
+from plot_config import (DPI_DRAFT, apply_rcparams,
+                         PANEL_LABEL_SIZE, REGION_TITLE_SIZE,
+                         LABEL_SIZE, TICK_SIZE, ANNOT_SIZE)
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 apply_theme()
@@ -79,7 +85,25 @@ with open(mod_df_file, 'rb') as f:
     mod_df = pkl.load(f)
 
 merged_monkey = monkeys['All']
+
+# Pre-computed permutation test results (run pca_contrib_stats.py to generate)
+n_monkeys     = len(monkey_name_map)
+perm_file     = os.path.join(pca_dir, f'pcContribPermTest_merged{n_monkeys}.p')
+print(f'Loading permutation test results from {perm_file} ...')
+with open(perm_file, 'rb') as f:
+    perm_results = pkl.load(f)
+
 print('Data loaded.')
+
+
+def _sig_label(p_val):
+    """Significance label string from a p-value."""
+    if p_val < 0.01:
+        return r'$\ast\!\ast$'
+    if p_val < 0.05:
+        return r'$\,\ast\ $'
+    return ' '
+
 
 # ---------------------------------------------------------------------------
 # Figure 1 — Per-monkey neuron contribution
@@ -151,18 +175,25 @@ joint_fig.savefig(monkey_out, bbox_inches='tight', dpi=DPI_DRAFT)
 plt.close(joint_fig)
 print(f'Saved {monkey_out}')
 
+# Fixed display order for panel C — reversed so top bar matches top of legend.
+# Legend (top→bottom): ipsi, both:ipsi, both:equal, both:opp, both:contra, contra, none
+# barh plots bottom→top, so list in reverse:
+MOD_ORDER = ['none', 'contra', 'both:contra', 'both:opp',
+             'both:equal', 'both:ipsi', 'ipsi']
+
 # ---------------------------------------------------------------------------
 # Figure 2 — Per-epoch modulation-type neuron contribution
 # ---------------------------------------------------------------------------
 print('\nPlotting per-epoch mod-type neuron contribution ...')
 for epoch in ['Cue', 'Grasp']:
     joint_fig, joint_axes = plt.subplots(
-        nrows=2, ncols=3, figsize=(11, 4),
-        gridspec_kw={'height_ratios': [1.5, 1]}
+        nrows=3, ncols=3, figsize=(11, 6.5),
+        gridspec_kw={'height_ratios': [1.5, 1, 0.9]}
     )
     for cort_idx, cortex in enumerate(CORTEX_LIST):
-        cort_ax = joint_axes[0][cort_idx]
-        cdf_ax  = joint_axes[1][cort_idx]
+        cort_ax  = joint_axes[0][cort_idx]
+        cdf_ax   = joint_axes[1][cort_idx]
+        score_ax = joint_axes[2][cort_idx]
 
         # Eigenvalue-weighted contribution weight
         merged_S  = merged_monkey.cortices[cortex]['SVD']['Merged']['Full']['S']
@@ -192,13 +223,14 @@ for epoch in ['Cue', 'Grasp']:
             if n_mod == 0:
                 continue   # skip empty mod types (ecdf undefined on empty set)
 
+            # Significance label from pre-computed permutation test results
+            cell = perm_results.get(epoch, {}).get(cortex, {}).get(mod_type)
+            if cell is not None:
+                sig_label = _sig_label(cell['label_perm_p'])
+            else:
+                sig_label = ' '
+
             mod_ecdf = stats.ecdf(neuron_list[mod_x])
-            ks_stat  = stats.ks_1samp(neuron_list[mod_x] / n_neurons,
-                                       stats.uniform.cdf)
-            p_val     = ks_stat[1]
-            sig_label = (r'$\ast\!\ast$' if p_val < 0.01
-                         else r'$\,\ast\ $' if p_val < 0.05
-                         else ' ')
             mod_ecdf.cdf.plot(cdf_ax, label=sig_label, c=color)
             cort_ax.bar(
                 x=neuron_list[mod_x], width=1.0, linewidth=0,
@@ -206,23 +238,88 @@ for epoch in ['Cue', 'Grasp']:
                 label=f'{mod_type}, n:{n_mod}', color=color,
             )
 
-        cdf_ax.plot([0, n_neurons], [0, 1], 'k--')
-        cdf_ax.set_ylabel('Cumulative Fraction')
+        # Region label on top row; panel labels on leftmost column
+        cort_ax.set_title(cortex, fontsize=REGION_TITLE_SIZE, fontweight='bold')
+        if cort_idx == 0:
+            # Use absolute point offsets so the label sits the same physical
+            # distance above each panel spine, regardless of panel height.
+            for ax, lbl in [(cort_ax, 'A'), (cdf_ax, 'B'), (score_ax, 'C')]:
+                ax.annotate(lbl, xy=(0, 1), xycoords='axes fraction',
+                            xytext=(-4, 4), textcoords='offset points',
+                            fontsize=PANEL_LABEL_SIZE, fontweight='bold',
+                            va='bottom', ha='right')
+
         cdf_ax.set_xlabel('Neuron Index')
         cdf_ax.set_xlim([0, n_neurons])
         cdf_ax.set_ylim([0, 1])
+        cdf_ax.yaxis.set_major_locator(ticker.MultipleLocator(0.5))
+        if cort_idx == 0:
+            cdf_ax.set_ylabel('Cumulative Fraction')
         leg = cdf_ax.legend(prop={'size': 6}, handlelength=0.6, handleheight=0.8,
                             borderpad=0.3, labelspacing=0.1, loc='lower right')
         for h in leg.legend_handles:
             h.set_linewidth(4.5)
 
         cort_ax.set_xlim([-1, n_neurons])
-        cort_ax.legend(title='Mod Type', prop={'size': 7}, handlelength=0.8,
-                       handleheight=0.8, borderpad=0.3, labelspacing=0.2,
-                       loc='upper right')
-        cort_ax.set_ylabel('Contribution')
+        cort_ax.yaxis.set_major_locator(ticker.MultipleLocator(0.05))
+        cort_ax.legend(title='Mod Type', prop={'size': 7}, title_fontsize=ANNOT_SIZE,
+                       handlelength=0.8, handleheight=0.8, borderpad=0.3,
+                       labelspacing=0.2, loc='upper right')
+        if cort_idx == 0:
+            cort_ax.set_ylabel('PC Contribution Score')
 
-    joint_fig.tight_layout()
+        # --- Panel C: score-proportion excess (obs − exp) ---
+        # Collect data in fixed order, skip absent/empty categories
+        bar_data = []
+        for mod_type in MOD_ORDER:
+            cell = perm_results.get(epoch, {}).get(cortex, {}).get(mod_type)
+            if cell is None:
+                continue
+            bar_data.append({
+                'label':  mod_type,
+                'color':  mod_color_map[mod_type],
+                'excess': cell['score_excess'],
+                'p':      cell['score_perm_p'],
+            })
+
+        y_pos   = np.arange(len(bar_data))
+        excesses = [d['excess'] for d in bar_data]
+        x_max   = max(abs(e) for e in excesses) if excesses else 0.05
+        x_lim   = max(x_max * 1.35, 0.01)   # leave room for asterisks
+
+        for i, d in enumerate(bar_data):
+            score_ax.barh(i, d['excess'], color=d['color'],
+                          alpha=0.85, height=0.75, linewidth=0)
+            # Significance markers at bar tip
+            p = d['p']
+            if p < 0.01:
+                marker = '**'
+            elif p < 0.05:
+                marker = '*'
+            else:
+                marker = ''
+            if marker:
+                offset = x_lim * 0.03
+                x_txt  = d['excess'] + (offset if d['excess'] >= 0 else -offset)
+                ha     = 'left' if d['excess'] >= 0 else 'right'
+                score_ax.text(x_txt, i, marker, va='center', ha=ha,
+                              fontsize=ANNOT_SIZE, fontweight='bold')
+
+        score_ax.axvline(0, color='k', linewidth=0.8, linestyle='--')
+        score_ax.set_xlim([-x_lim, x_lim])
+        score_ax.set_yticks(y_pos)
+        score_ax.set_yticklabels([])   # legend above already maps color→mod type
+        # Sparse x-ticks at 0.05 intervals
+        score_ax.xaxis.set_major_locator(ticker.MultipleLocator(0.05))
+        score_ax.set_xlabel('Score proportion\n(observed − expected)', fontsize=LABEL_SIZE)
+        score_ax.tick_params(axis='x', labelsize=TICK_SIZE)
+        score_ax.spines['top'].set_visible(False)
+        score_ax.spines['right'].set_visible(False)
+        score_ax.spines['left'].set_visible(False)
+        score_ax.tick_params(left=False)
+
+    joint_fig.tight_layout(h_pad=0.5, w_pad=0.5)
+    joint_fig.subplots_adjust(top=0.88, hspace=0.42)
     epoch_out = os.path.join(PCA_FIG_DIR,
                              f'neuronModTypeCont{epoch}_orientMerged.png')
     joint_fig.savefig(epoch_out, bbox_inches='tight', dpi=DPI_DRAFT)

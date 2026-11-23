@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from utils.Monkey import Monkey
-from utils.pca_utils import compute_subspace
+from utils.pca_utils import compute_subspace, project_sdf
 
 from config import (
     MONKEY_NAME_MAP  as monkey_name_map,
@@ -50,7 +50,7 @@ os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-N_SUBSETS      = 5      # Number of random trial subsamples
+N_SUBSETS      = 100    # Number of random trial subsamples
 TRIAL_FRACTION = 0.80   # Fraction of each condition's trials per subset
 N_DIMS         = 5      # Subspace dimensionality for principal angles
 NEW_POPDICT    = False  # Set True to rebuild the population SDF dict from scratch
@@ -511,5 +511,92 @@ region_contrib_file = os.path.join(
 with open(region_contrib_file, 'wb') as f:
     pkl.dump(region_contributions, f)
 print(f'Per-region contributions saved → {region_contrib_file}')
+
+# ---------------------------------------------------------------------------
+# Trajectory distances between conditions (C24 — reviewer response)
+#
+# For each cortex and monkey, project each condition's mean SDF onto the
+# first N_DIMS dimensions of the region's own PC space (V_full from the
+# merged 'Full' SVD), then compute the Euclidean distance between every
+# condition pair at each time bin.  Distances are averaged within the Cue
+# and Grasp epoch windows.
+#
+# The 6 pairwise combinations of 4 conditions (c_h, c_v, i_h, i_v) are
+# computed for each of the three regions, using each monkey individually
+# and the merged 'All' monkey.
+#
+# Outputs:
+#   TrajDistances_merged{n}.p  —  per-monkey epoch-averaged distances and
+#                                  full timeseries for all cortices and pairs
+# ---------------------------------------------------------------------------
+from itertools import combinations as _combinations
+
+print('\nComputing trajectory separation distances ...')
+
+# Active epochs (exclude Pre-Cue baseline)
+_active_epochs = [e for e in epoch_window_map if e != 'Pre-Cue']
+
+def _epoch_bin_slice(epoch):
+    """Return the slice of time-bins spanning the epoch window."""
+    t0 = (epoch_window_map[epoch]['time'] + epoch_window_map[epoch]['window'][0]) // binsize
+    t1 = (epoch_window_map[epoch]['time'] + epoch_window_map[epoch]['window'][1]) // binsize
+    return slice(int(t0), int(t1))
+
+_epoch_slices = {ep: _epoch_bin_slice(ep) for ep in _active_epochs}
+
+traj_dist_results = {}
+
+for cortex in cortex_map.keys():
+    traj_dist_results[cortex] = {}
+
+    for monkey_name, monkey_obj in monkeys.items():
+        V_full    = monkey_obj.cortices[cortex]['SVD']['Merged']['Full']['V']
+        cond_list = list(condition_map[cortex].keys())
+
+        # Project each condition's mean SDF onto the first N_DIMS PCs of this region
+        cond_projs = {}
+        for cond in cond_list:
+            cond_sdf  = monkey_obj.cortices[cortex]['SVD']['Merged'][cond]['sdf']
+            cond_proj = project_sdf(cond_sdf, V_full)       # (T, n_pcs) torch tensor
+            cond_projs[cond] = cond_proj[:, :N_DIMS]        # (T, N_DIMS)
+
+        # Pairwise Euclidean distances over the full concatenated timeline
+        pair_timeseries  = {}
+        pair_epoch_means = {ep: {} for ep in _active_epochs}
+
+        for cond_a, cond_b in _combinations(cond_list, 2):
+            pair_key = f'{cond_a}:{cond_b}'
+            diff = cond_projs[cond_a] - cond_projs[cond_b]       # (T, N_DIMS)
+            dist = torch.norm(diff, dim=1).numpy()                 # (T,)
+            pair_timeseries[pair_key] = dist
+            for ep in _active_epochs:
+                sl = _epoch_slices[ep]
+                pair_epoch_means[ep][pair_key] = float(dist[sl].mean())
+
+        traj_dist_results[cortex][monkey_name] = {
+            'timeseries':  pair_timeseries,
+            'epoch_means': pair_epoch_means,
+            'cond_list':   cond_list,
+        }
+
+    print(f'  {cortex}: distances computed for {len(monkeys)} monkeys')
+
+# Serialise epoch_slices as (start, stop) tuples (slice objects are picklable
+# but tuples are easier to reconstruct in downstream scripts)
+_epoch_slice_bounds = {
+    ep: (_epoch_slices[ep].start, _epoch_slices[ep].stop)
+    for ep in _active_epochs
+}
+
+traj_dist_file = os.path.join(pca_dir, f'TrajDistances_merged{len(monkey_name_map)}.p')
+with open(traj_dist_file, 'wb') as f:
+    pkl.dump({
+        'results':           traj_dist_results,
+        'epoch_slice_bounds': _epoch_slice_bounds,
+        'active_epochs':     _active_epochs,
+        'n_dims':            N_DIMS,
+        'binsize':           binsize,
+    }, f)
+print(f'Trajectory distances saved → {traj_dist_file}')
 
 print('\npca_compute.py complete.')
