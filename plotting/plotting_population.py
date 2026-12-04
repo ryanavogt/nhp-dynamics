@@ -78,6 +78,32 @@ def _subfig_panel_label(subfig, letter):
         clip_on=False,
     )
 
+def _gof_marker(ax, x_center, y_top, sig, ylim, show_ns=False):
+    """
+    Significance marker centred above a bar pair (GoF test vs 50/50).
+    Skipped when sig == 'ns' and show_ns is False.
+    """
+    if sig == 'ns' and not show_ns:
+        return
+    fs  = 8      if sig == 'ns' else 12
+    col = '#888888' if sig == 'ns' else '#222222'
+    ax.text(x_center, y_top + ylim * 0.03, sig,
+            ha='center', va='bottom', fontsize=fs, color=col)
+
+def _sig_bracket(ax, x_lo, x_hi, y, sig, ylim):
+    """
+    Horizontal significance bracket spanning two bar-group centres,
+    with vertical tick marks and a significance label.
+    """
+    tick = ylim * 0.025
+    gap  = ylim * 0.02
+    kw   = dict(lw=0.8, color='#333333', clip_on=False)
+    ax.plot([x_lo, x_hi], [y,       y      ], **kw)
+    ax.plot([x_lo, x_lo], [y - tick, y     ], **kw)
+    ax.plot([x_hi, x_hi], [y - tick, y     ], **kw)
+    ax.text((x_lo + x_hi) / 2, y + gap, sig,
+            ha='center', va='bottom', fontsize=12, color='#222222')
+
 # ---------------------------------------------------------------------------
 # Parameters
 # ---------------------------------------------------------------------------
@@ -147,6 +173,21 @@ side_labels4 = ['Ipsilateral', 'Contralateral']
 side_colors4 = ['#8B7DC8', '#E8927C']
 bar_width4   = 0.35
 
+# ── Stats from population_stats.py (Bonferroni-corrected, α = 0.05) ─────────
+# Test 1: GoF vs 50/50 per region × epoch — list indexed [Cue, Grasp]
+_gof_sig = {
+    'M1':  ['**',  '***'],
+    'PMd': ['ns',  'ns' ],
+    'PMv': ['**',  'ns' ],
+}
+# Test 2: Cue-vs-Grasp epoch shift per region (None = not significant)
+_epoch_shift_sig = {
+    'M1':  None,
+    'PMd': None,
+    'PMv': '*',
+}
+SHOW_NS_GOF = False    # True → also annotate non-significant GoF pairs
+
 bar_max4 = max(
     vals.max() * 100
     for region in regions
@@ -189,6 +230,30 @@ for reg_idx, region in enumerate(regions):
     ax_bar4.text(0.98, 0.96, f'n = {n_neurons_r}',
                  transform=ax_bar4.transAxes, ha='right', va='top', fontsize=9)
     ax_bar4.spines[['top', 'right']].set_visible(False)
+
+    # ── Significance annotations ──────────────────────────────────────────────
+    # Test 1: GoF marker above each epoch × hand pair
+    for ep_idx, sig in enumerate(_gof_sig[region]):
+        x_ctr = x_epochs4[ep_idx] + bar_width4 / 2
+        y_top = max(
+            event_neuron_max[region]['proportions'][sk][ep_idx] * 100
+            for sk in side_keys4
+        )
+        _gof_marker(ax_bar4, x_ctr, y_top, sig, bar_ylim4,
+                    show_ns=SHOW_NS_GOF)
+
+    # Test 2: epoch-shift bracket (only where significant)
+    if _epoch_shift_sig[region] is not None:
+        x_cue   = x_epochs4[0] + bar_width4 / 2
+        x_grasp = x_epochs4[1] + bar_width4 / 2
+        y_max   = max(
+            event_neuron_max[region]['proportions'][sk][ep] * 100
+            for sk in side_keys4
+            for ep in range(len(active_epochs4))
+        )
+        y_bkt   = y_max + bar_ylim4 * 0.20
+        _sig_bracket(ax_bar4, x_cue, x_grasp, y_bkt,
+                     _epoch_shift_sig[region], bar_ylim4)
 
     if reg_idx == 0:
         ax_bar4.set_ylabel('Neurons at max (%)')

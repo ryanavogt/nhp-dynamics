@@ -20,7 +20,7 @@ import pickle as pkl
 import glob
 from collections import defaultdict
 
-from OLD.config import PROCESSED_DIR
+from config import (PROCESSED_DIR)
 
 # ── Files expected in every processed session directory ──────────────────────
 REQUIRED_FILES = [

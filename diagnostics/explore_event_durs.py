@@ -3,22 +3,32 @@ explore_event_durs.py — Distribution of inter-event durations.
 
 Two rows of plots:
   Row 1  Format B monkeys (Green, Red)  — 4 events
-           trialRewardDrop  pre-mask   (from trial_data.p)
-           trialGraspOn     post-mask  (from durs_list_merged)
-           trialReachOn     post-mask  (from durs_list_merged)
-           trialGraspOff    post-mask  (from durs_list_merged)
+           trialRewardDrop  pre-mask    (from trial_data.p)
+           trialGraspOn     pre-mask    (trialGraspOn − trialRewardDrop, from trial_data.p)
+           trialReachOn     pre-mask    (from eventDurs_raw.p; falls back to eventDurs.p)
+           trialGraspOff    pre-mask    (from eventDurs_raw.p; falls back to eventDurs.p)
 
   Row 2  Format A monkeys (Yellow, Blue) — 2 events
-           trialRewardDrop  pre-mask   (from trial_data.p)
-           trialGraspOn     post-mask  (trialGraspOn − trialRewardDrop from eventTimes.p)
+           trialRewardDrop  pre-mask    (from trial_data.p)
+           trialGraspOn     pre-mask    (trialGraspOn − trialRewardDrop, from trial_data.p)
 
 Red shading marks the rejection region for every EVENT_THRESHOLDS_PREP bound
-(trialRewardDrop, trialGraspOn) and every EVENT_THRESHOLDS_DURS bound
-(trialGraspOff, trialReachOn).
+(trialGraspOn) and every EVENT_THRESHOLDS_DURS bound (trialGraspOff, trialReachOn).
+trialRewardDrop has no threshold in config (cue delay is machine-controlled) so
+it is shown without rejection shading.
 
-Console prints how many trials each filter removed.
+All distributions are PRE-mask so the removal percentages reflect actual trial
+loss from each threshold. For trialGraspOff and trialReachOn, eventDurs_raw.p
+(written by the updated data_prep_merge.py) is used when available; sessions
+processed with an older pipeline version fall back to eventDurs.p (post-mask,
+showing 0% removal for those events).
 
-Run from the project root after data_prep_merge and the merge step.
+Console prints summary statistics and how many trials each active filter removes.
+
+Data are loaded directly from per-session pickles in Data/Processed/ — no
+dependency on the merged Summary files.
+
+Run from the project root after data_prep_merge.py has been run.
 """
 
 import sys as _sys, os as _os
@@ -38,8 +48,8 @@ from config import (
     MONKEY_NAME_MAP         as monkey_name_map,
     MONKEY_LIST_FORMAT_A    as m_list_a,
     MONKEY_LIST_FORMAT_B    as m_list_b,
-    SUMMARY_DIR             as summary_dir,
     PROCESSED_DIR           as processed_dir,
+    POPULATION_DIR          as population_dir,
     EVENT_THRESHOLDS_PREP   as thresholds_prep,
     EVENT_THRESHOLDS_DURS   as thresholds_durs,
 )
@@ -78,50 +88,70 @@ def load_reward_drop(monkey_labels):
     return np.concatenate(vals) if vals else np.array([])
 
 
-def load_grasp_on_dur_A(monkey_labels):
+def load_grasp_on_dur_premask(monkey_labels):
     """
-    Load trialGraspOn duration POST-mask for Format A monkeys.
-    Computed as trialGraspOn − trialRewardDrop from eventTimes.p.
+    Pre-mask cue-to-grasp duration from trial_data.p (all trials, before any mask).
+    Computed as trialGraspOn − trialRewardDrop.
+    Works for both Format A and Format B monkeys.
     """
     vals = []
     for sdir in session_dirs_for(monkey_labels):
-        fpath = os.path.join(sdir, 'eventTimes.p')
+        fpath = os.path.join(sdir, 'trial_data.p')
         if not os.path.isfile(fpath):
             continue
         with open(fpath, 'rb') as f:
-            et = pkl.load(f)
-        go = et.get('trialGraspOn')
-        rd = et.get('trialRewardDrop')
+            td = pkl.load(f)
+        go = td.get('trialGraspOn')
+        rd = td.get('trialRewardDrop')
         if go is not None and rd is not None:
             arr = np.array(go).astype(float) - np.array(rd).astype(float)
             vals.append(arr[np.isfinite(arr)])
     return np.concatenate(vals) if vals else np.array([])
 
 
-# ---------------------------------------------------------------------------
-# Load Format B merged durations (post-mask)
-# ---------------------------------------------------------------------------
-durs_filename = os.path.join(summary_dir, f'durs_list_merged{len(monkey_name_map)}.p')
-with open(durs_filename, 'rb') as f:
-    all_durs_b = pkl.load(f)
+def load_event_durs_b(monkey_labels, event_key):
+    """
+    Load a pre-mask duration for Format B monkeys.
+    Prefers eventDurs_raw.p (written by updated data_prep_merge.py before the
+    mask is applied); falls back to eventDurs.p for older processed sessions.
+    Keys: 'trialReachOn', 'trialGraspOff'.
+    """
+    vals = []
+    for sdir in session_dirs_for(monkey_labels):
+        # Prefer raw (pre-mask) if available
+        fpath = os.path.join(sdir, 'eventDurs_raw.p')
+        if not os.path.isfile(fpath):
+            fpath = os.path.join(sdir, 'eventDurs.p')
+        if not os.path.isfile(fpath):
+            continue
+        with open(fpath, 'rb') as f:
+            durs = pkl.load(f)
+        if not isinstance(durs, dict) or event_key not in durs:
+            continue
+        arr = np.array(durs[event_key]).astype(float).ravel()
+        vals.append(arr[np.isfinite(arr)])
+    return np.concatenate(vals) if vals else np.array([])
+
 
 # ---------------------------------------------------------------------------
 # Assemble data for each row
 # ---------------------------------------------------------------------------
 FORMAT_B_DATA = {
     'trialRewardDrop': load_reward_drop(m_list_b),
-    **{k: np.array(v).astype(float) for k, v in all_durs_b.items()},
+    'trialGraspOn':    load_grasp_on_dur_premask(m_list_b),
+    'trialReachOn':    load_event_durs_b(m_list_b, 'trialReachOn'),
+    'trialGraspOff':   load_event_durs_b(m_list_b, 'trialGraspOff'),
 }
 FORMAT_A_DATA = {
     'trialRewardDrop': load_reward_drop(m_list_a),
-    'trialGraspOn':    load_grasp_on_dur_A(m_list_a),
+    'trialGraspOn':    load_grasp_on_dur_premask(m_list_a),
 }
 
 ROWS = [
-    ('Format B — Green, Red  (pre-mask: trialRewardDrop;  post-mask: rest)',
+    ('Format B — Green, Red  (all pre-mask)',
      FORMAT_B_DATA,
      ['trialRewardDrop', 'trialGraspOn', 'trialReachOn', 'trialGraspOff']),
-    ('Format A — Yellow, Blue  (pre-mask: trialRewardDrop;  post-mask: trialGraspOn)',
+    ('Format A — Yellow, Blue  (all pre-mask)',
      FORMAT_A_DATA,
      ['trialRewardDrop', 'trialGraspOn']),
 ]
@@ -175,21 +205,29 @@ for sf, (row_title, data_dict, events) in zip(subfigs, ROWS):
         ax_s  = axes[1, col]
         thr   = ALL_THRESHOLDS.get(event)   # (lo, hi) or None
 
-        # Histogram + KDE
-        ax_h.hist(vals, bins=40, color=color, alpha=0.35, density=True)
-        x_kde = np.linspace(vals.min(), vals.max(), 400)
+        # Axis range: p0.5–p99.5 so extreme pre-mask outliers don't
+        # compress the core distribution into a single pixel.
+        # Removal percentages in the console still use the full dataset.
+        x_lo  = max(0, float(np.percentile(vals, 0.5)))
+        x_hi  = float(np.percentile(vals, 99.5))
+        pad   = 0.05 * (x_hi - x_lo)
+
+        # Histogram + KDE (both computed over the visible range)
+        ax_h.hist(vals, bins=40, color=color, alpha=0.35, density=True,
+                  range=(x_lo, x_hi))
+        x_kde = np.linspace(x_lo, x_hi, 400)
         kde   = gaussian_kde(vals, bw_method='scott')
         ax_h.plot(x_kde, kde(x_kde), color=color, lw=2)
         ax_h.set_xlabel('Duration (ms)')
         ax_h.set_ylabel('Density' if col == 0 else '')
         ax_h.set_title(label)
 
-        # Threshold shading (red = rejected region)
+        # Threshold shading (red = rejected region, clipped to visible axis range)
         if thr is not None:
             lo, hi = thr
             ylims = ax_h.get_ylim()
-            ax_h.axvspan(vals.min(), lo, color='tab:red', alpha=0.12, zorder=0)
-            ax_h.axvspan(hi, vals.max(), color='tab:red', alpha=0.12, zorder=0)
+            ax_h.axvspan(x_lo - pad, lo, color='tab:red', alpha=0.12, zorder=0)
+            ax_h.axvspan(hi, x_hi + pad, color='tab:red', alpha=0.12, zorder=0)
             ax_h.axvline(lo, color='tab:red', lw=1.2, ls='--',
                          label=f'thresh [{lo}, {hi}]')
             ax_h.axvline(hi, color='tab:red', lw=1.2, ls='--')
@@ -201,6 +239,8 @@ for sf, (row_title, data_dict, events) in zip(subfigs, ROWS):
             n_out   = int(np.sum((vals < lo) | (vals > hi)))
             print(f'  {label.replace(chr(10), " ")}: '
                   f'{n_out} / {n_total} removed ({100*n_out/n_total:.1f}%)')
+
+        ax_h.set_xlim(x_lo - pad, x_hi + pad)
 
         # Percentile lines
         for p, v in zip(PERCENTILES, pcts):
@@ -230,7 +270,8 @@ for sf, (row_title, data_dict, events) in zip(subfigs, ROWS):
         for p, v in zip(PERCENTILES, pcts):
             print(f'  p{p:<2}    = {v:.1f} ms')
 
-out = os.path.join(summary_dir, 'event_dur_distributions.png')
+os.makedirs(population_dir, exist_ok=True)
+out = os.path.join(population_dir, 'event_dur_distributions.png')
 fig.tight_layout()
 fig.savefig(out, dpi=200, bbox_inches='tight')
 plt.close(fig)

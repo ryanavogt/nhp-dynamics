@@ -54,6 +54,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
+import matplotlib.lines as mlines
 from matplotlib.lines import Line2D
 
 from config import (
@@ -81,6 +82,8 @@ MONKEY_COLORS  = {'G': '#1b7837', 'Y': '#762a83', 'B': '#d6604d', 'Z': '#4393c3'
 FIGSIZE_WIDE  = (14, 4)
 FIGSIZE_TALL  = (12, 8)
 DPI           = 150
+
+MIN_N_COMPARE = 3   # min n_compare to include in subspace_vs_variance scatter
 
 
 # ---------------------------------------------------------------------------
@@ -260,10 +263,19 @@ def plot_variance_share_heatmap(records):
     n_sess = len(full)
     tags   = [r['tag'] for r in full]
 
-    fig, axes = plt.subplots(1, 3, figsize=(14, max(4, n_sess * 0.35 + 2)),
-                             sharey=True)
+    # Leave extra right margin for neuron-count annotations + shared colorbar.
+    # Layout: [M1 heatmap] [PMd heatmap] [PMv heatmap] [colorbar]
+    fig_h = max(4, n_sess * 0.40 + 2)
+    fig   = plt.figure(figsize=(15, fig_h))
+    # widths: 3 equal heatmap columns + 1 narrow colorbar column
+    gs    = fig.add_gridspec(1, 4, width_ratios=[1, 1, 1, 0.07],
+                             wspace=0.35, left=0.10, right=0.93,
+                             top=0.92, bottom=0.08)
+    axes  = [fig.add_subplot(gs[0, k]) for k in range(3)]
+    cax   = fig.add_subplot(gs[0, 3])
 
-    for ax, cx in zip(axes, CORTEX_LIST):
+    im_last = None
+    for col, (ax, cx) in enumerate(zip(axes, CORTEX_LIST)):
         mat = np.full((n_sess, n_pcs), np.nan)
         for i, r in enumerate(full):
             pc_shares = r.get('variance_share', {}).get(cx, {}).get('pc_shares')
@@ -272,19 +284,39 @@ def plot_variance_share_heatmap(records):
 
         im = ax.imshow(mat, aspect='auto', cmap='YlOrRd',
                        vmin=0, vmax=1, interpolation='nearest')
+        im_last = im
+
         ax.set_title(cx, fontsize=12)
         ax.set_xlabel('Joint PC', fontsize=9)
         ax.set_xticks(np.arange(n_pcs))
         ax.set_xticklabels(np.arange(1, n_pcs + 1), fontsize=7)
-        if ax == axes[0]:
-            ax.set_yticks(np.arange(n_sess))
+        ax.set_yticks(np.arange(n_sess))
+        if col == 0:
             ax.set_yticklabels(tags, fontsize=6)
             ax.set_ylabel('Session', fontsize=9)
-        fig.colorbar(im, ax=ax, fraction=0.03, pad=0.03,
-                     label='Fraction of PC explained')
+        else:
+            ax.set_yticklabels([])
 
-    fig.suptitle('Per-PC variance share by region', fontsize=13)
-    fig.tight_layout()
+        # Neuron count annotations to the right of each row
+        for i, r in enumerate(full):
+            n_neurons = r.get('n_neurons', {}).get(cx)
+            label = str(int(n_neurons)) if n_neurons is not None else '?'
+            ax.text(
+                1.02, (n_sess - 1 - i + 0.5) / n_sess,
+                label,
+                transform=ax.transAxes,
+                fontsize=5.5,
+                va='center', ha='left',
+                color='#333333',
+            )
+
+    # Single shared colorbar in the dedicated column
+    fig.colorbar(im_last, cax=cax, label='Fraction of PC explained')
+    cax.tick_params(labelsize=8)
+    cax.yaxis.label.set_size(8)
+
+    fig.suptitle('Per-PC variance share by region  (n = neurons per region)',
+                 fontsize=12)
     out = os.path.join(FIG_DIR, 'variance_share_heatmap.png')
     fig.savefig(out, dpi=DPI, bbox_inches='tight')
     plt.close(fig)
@@ -394,7 +426,89 @@ def plot_ttv_summary(records):
 
 
 # ---------------------------------------------------------------------------
-# Figure 6: Lead-lag across sessions
+# Figure 6: Subspace alignment — mean cosine vs. variance share (scatter)
+# ---------------------------------------------------------------------------
+
+def plot_subspace_vs_variance(records):
+    """
+    Scatter plot: mean subspace-alignment cosine vs. per-region variance share.
+
+    One point per (session x region) where n_compare >= MIN_N_COMPARE.
+    Region is encoded by colour; monkey by marker shape.
+
+    Points with n_compare < MIN_N_COMPARE are excluded because a mean cosine
+    over 1-2 PCs is not a stable estimate of subspace overlap.  This mainly
+    affects PMv sessions with very few neurons.
+    """
+    fig, ax = plt.subplots(figsize=(5.5, 4.5))
+
+    for r in records:
+        sub_align = r.get('subspace_alignment', {})
+        var_share = r.get('variance_share', {})
+        monkey    = r['monkey_label']
+        marker    = MONKEY_MARKERS.get(monkey, 'o')
+
+        for cx in r.get('cortex_list', []):
+            if cx not in sub_align or cx not in var_share:
+                continue
+            n_compare = sub_align[cx].get('n_compare', 0)
+            if n_compare < MIN_N_COMPARE:
+                continue
+
+            cosines = sub_align[cx].get('cosines')
+            if cosines is None or len(cosines) == 0:
+                continue
+            mean_cos = float(np.nanmean(cosines))
+            var      = var_share[cx].get('total_share', np.nan)
+
+            ax.scatter(
+                var, mean_cos,
+                s=55,
+                c=REGION_COLORS.get(cx, 'grey'),
+                marker=marker,
+                alpha=0.80,
+                linewidths=0.4,
+                edgecolors='k',
+                zorder=3,
+            )
+
+    ax.set_xlabel('Variance share (fraction of joint PCA variance)', fontsize=11)
+    ax.set_ylabel('Mean subspace alignment cosine', fontsize=11)
+    ax.set_title(f'Subspace alignment vs. variance share\n'
+                 f'(n_compare >= {MIN_N_COMPARE})', fontsize=11)
+    ax.set_xlim(-0.02, 1.05)
+    ax.set_ylim(0.4, 1.05)
+    ax.axhline(1.0, color='grey', lw=0.8, ls='--', zorder=1)
+    ax.tick_params(labelsize=10)
+    ax.spines[['top', 'right']].set_visible(False)
+
+    region_handles = [
+        mlines.Line2D([], [], color=REGION_COLORS.get(cx, 'grey'),
+                      marker='o', linestyle='None', markersize=7, label=cx)
+        for cx in CORTEX_LIST
+    ]
+    monkey_handles = [
+        mlines.Line2D([], [], color='grey', marker=mk, linestyle='None',
+                      markersize=7, label=f'Monkey {m}')
+        for m, mk in MONKEY_MARKERS.items()
+    ]
+    leg1 = ax.legend(handles=region_handles, title='Region',
+                     loc='lower right', fontsize=9, title_fontsize=9,
+                     framealpha=0.7)
+    ax.add_artist(leg1)
+    ax.legend(handles=monkey_handles, title='Monkey',
+              loc='lower left', fontsize=9, title_fontsize=9,
+              framealpha=0.7)
+
+    fig.tight_layout()
+    out = os.path.join(FIG_DIR, 'subspace_vs_variance.png')
+    fig.savefig(out, dpi=DPI, bbox_inches='tight')
+    plt.close(fig)
+    print(f'Saved {out}')
+
+
+# ---------------------------------------------------------------------------
+# Figure 7: Lead-lag across sessions
 # ---------------------------------------------------------------------------
 
 def plot_lead_lag(records):
@@ -497,6 +611,7 @@ def main():
     plot_variance_share_heatmap(records)
     plot_subspace_alignment(records)
     plot_ttv_summary(records)
+    plot_subspace_vs_variance(records)
     plot_lead_lag(records)
     print('\nDone.')
 

@@ -13,16 +13,17 @@ import numpy as np
 from utils.sig_proc import trial_splitter
 
 from config import (
-    MONKEY_NAME_MAP       as monkey_name_map,
-    M1_HEMISPHERE_MAP     as m1_hemisphere_map,
-    MONKEY_LIST_FORMAT_A  as m_list_1,
-    MONKEY_LIST_FORMAT_B  as m_list_2,
-    SCALE_MONKEYS         as scale_monkeys,
-    MATLAB_DIR            as matlab_dir,
-    SORTING_DIR           as sorting_dir,
-    PROCESSED_DIR         as processed_dir,
-    EVENTS_MERGE          as event_list,
-    EVENT_THRESHOLDS_PREP as event_thresholds,
+    MONKEY_NAME_MAP          as monkey_name_map,
+    M1_HEMISPHERE_MAP        as m1_hemisphere_map,
+    MONKEY_LIST_FORMAT_A     as m_list_1,
+    MONKEY_LIST_FORMAT_B     as m_list_2,
+    SCALE_MONKEYS            as scale_monkeys,
+    MATLAB_DIR               as matlab_dir,
+    SORTING_DIR              as sorting_dir,
+    PROCESSED_DIR            as processed_dir,
+    EVENTS_MERGE             as event_list,
+    EVENT_THRESHOLDS_PREP    as event_thresholds,
+    EVENT_THRESHOLDS_DURS    as dur_thresholds,
 )
 
 load_override = True
@@ -150,6 +151,23 @@ for file in file_list_1 + file_list_2:
             lo, hi      = event_thresholds[event]
             full_mask  &= (event_duration > lo) & (event_duration < hi)
         prev_times      = event_times_arr
+
+    # Save raw (pre-mask) durations for the explore_event_durs.py diagnostic.
+    # Written here so the values are unfiltered by either threshold dict.
+    if track_durs:
+        raw_durs = {k: np.array(v) for k, v in event_durs.items()}
+        with open(os.path.join(save_dir, 'eventDurs_raw.p'), 'wb') as f:
+            pkl.dump(raw_durs, f)
+
+    # ── Extend mask with Format B duration thresholds (EVENT_THRESHOLDS_DURS) ─
+    # trialGraspOff and trialReachOn are only recorded for Format B monkeys.
+    # Applied here so the saved mask (and all downstream analyses) uses a
+    # consistent, fully-filtered trial set.
+    if file in file_list_2:
+        for key, (lo, hi) in dur_thresholds.items():
+            if key in event_durs:
+                vals       = np.array(event_durs[key])
+                full_mask &= (vals > lo) & (vals < hi)
 
     rel_event_times = {event: trial_data[event].values[full_mask] for event in event_list}
     print(f'  Keep proportion: {full_mask.sum() / full_mask.shape[0]:.2f}\n')
